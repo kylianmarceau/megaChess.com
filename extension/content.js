@@ -11,7 +11,6 @@
 
   let worker = null;
   let overlay = null;
-  let debugPanel = null;
   let enabled = true;
   let isAnalyzing = false;
   let hasInitialized = false;
@@ -77,12 +76,12 @@
     try {
       worker = new Worker('/bundles/app/js/vendor/jschessengine/stockfish.asm.1abfa10c.js');
       workerMode = 'page';
-      updateDebug('worker', 'created page engine');
+        updateDebug();
     } catch (error) {
       console.warn('[ChessHelper] Page engine worker failed, using bundled engine:', error);
       worker = createExtensionWorker();
       workerMode = 'extension';
-      updateDebug('worker', 'created extension engine');
+      updateDebug();
     }
 
     workerReady = false;
@@ -91,7 +90,7 @@
       const line = typeof e.data === 'string' ? e.data : '';
       if (line === 'uciok' || line === 'readyok' || line.startsWith('info depth')) {
         console.debug('[ChessHelper] Engine:', line);
-        updateDebug('engine', line);
+        updateDebug();
         workerReady = true;
       }
       if (line.startsWith('bestmove')) {
@@ -102,7 +101,7 @@
         searchTimeout = null;
         lastBestMove = move || null;
         console.debug('[ChessHelper] Best move:', move, 'for', lastFen);
-        updateDebug('bestmove', move || 'none');
+        updateDebug();
         if (move && move !== '(none)') {
           drawArrow(move);
         }
@@ -114,7 +113,7 @@
       isAnalyzing = false;
       clearTimeout(searchTimeout);
       searchTimeout = null;
-      updateDebug('workerError', e.message || 'worker error');
+      updateDebug();
     };
 
     if (workerMode === 'extension') {
@@ -123,7 +122,7 @@
       worker.postMessage('isready');
     } else {
       workerReady = true;
-      updateDebug('engine', 'page worker ready');
+      updateDebug();
     }
   }
 
@@ -135,7 +134,7 @@
       document.querySelector('wc-chess-board');
 
     if (directBoard) {
-      updateDebug('board', directBoard.tagName.toLowerCase());
+      updateDebug();
       return directBoard;
     }
 
@@ -174,12 +173,7 @@
       }
     });
 
-    updateDebug(
-      'board',
-      bestBoard
-        ? `${bestBoard.tagName.toLowerCase()} ${Math.round(bestBoard.getBoundingClientRect().width)}x${Math.round(bestBoard.getBoundingClientRect().height)}`
-        : 'not found'
-    );
+    updateDebug();
 
     const board = bestBoard;
     return board;
@@ -347,9 +341,7 @@
     }
 
     const turn = detectTurn(board);
-    updateDebug('pieces', String(pieceCount));
-    updateDebug('turn', turn);
-    updateDebug('board', `${board.tagName.toLowerCase()}${flipped ? ' flipped' : ''}`);
+    updateDebug();
 
     // We omit castling / en-passant for simplicity – move quality is still high
     return `${fenPos} ${turn} - - 0 1`;
@@ -435,7 +427,7 @@
     if (!fen || fen === lastFen) return;
 
     console.debug('[ChessHelper] Analyzing FEN:', fen);
-    updateDebug('fen', fen);
+    updateDebug();
     lastFen = fen;
     isAnalyzing = true;
     clearArrow();
@@ -444,13 +436,13 @@
     searchTimeout = setTimeout(() => {
       if (!isAnalyzing) return;
       isAnalyzing = false;
-      updateDebug('engine', 'search timeout');
+      updateDebug();
       console.warn('[ChessHelper] Search timed out for FEN:', fen);
     }, 2500);
 
     worker.postMessage(`position fen ${fen}`);
     worker.postMessage(workerMode === 'page' ? 'go depth 12' : 'go movetime 600');
-    updateDebug('engine', workerReady ? `searching (${workerMode})` : 'waiting for init');
+    updateDebug();
   }
 
   function debouncedAnalyze() {
@@ -480,66 +472,26 @@
     const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
     const marker = document.createElementNS('http://www.w3.org/2000/svg', 'marker');
     marker.setAttribute('id', 'ch-head');
-    marker.setAttribute('markerWidth', '18');
-    marker.setAttribute('markerHeight', '14');
-    marker.setAttribute('refX', '14');
-    marker.setAttribute('refY', '7');
+    marker.setAttribute('markerWidth', '20');
+    marker.setAttribute('markerHeight', '16');
+    marker.setAttribute('refX', '0');
+    marker.setAttribute('refY', '8');
     marker.setAttribute('orient', 'auto');
     marker.setAttribute('markerUnits', 'userSpaceOnUse');
 
     const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-    poly.setAttribute('points', '0 0, 18 7, 0 14');
+    poly.setAttribute('points', '0 0, 20 8, 0 16');
     poly.setAttribute('fill', '#e2a11d');
     poly.setAttribute('fill-opacity', '0.72');
     marker.appendChild(poly);
     defs.appendChild(marker);
     overlay.appendChild(defs);
     document.body.appendChild(overlay);
-    updateDebug('overlay', 'created');
     return overlay;
   }
 
-  function ensureDebugPanel() {
-    if (debugPanel && document.body.contains(debugPanel)) return debugPanel;
-
-    debugPanel = document.createElement('div');
-    debugPanel.id = 'chess-helper-debug';
-    debugPanel.style.cssText = [
-      'position:fixed',
-      'right:12px',
-      'bottom:12px',
-      'max-width:320px',
-      'background:rgba(10,10,14,0.9)',
-      'color:#d8ffe1',
-      'font:12px/1.4 monospace',
-      'padding:8px 10px',
-      'border:1px solid rgba(0,230,118,0.45)',
-      'border-radius:8px',
-      'z-index:100000',
-      'pointer-events:none',
-      'white-space:pre-wrap',
-    ].join(';');
-    document.body.appendChild(debugPanel);
-    return debugPanel;
-  }
-
-  function updateDebug(key, value) {
-    const panel = ensureDebugPanel();
-    panel.dataset[key] = String(value);
-
-    const lines = [
-      `board: ${panel.dataset.board || '-'}`,
-      `pieces: ${panel.dataset.pieces || '-'}`,
-      `turn: ${panel.dataset.turn || '-'}`,
-      `worker: ${panel.dataset.worker || '-'}`,
-      `engine: ${panel.dataset.engine || '-'}`,
-      `fen: ${panel.dataset.fen || '-'}`,
-      `bestmove: ${panel.dataset.bestmove || '-'}`,
-      `overlay: ${panel.dataset.overlay || '-'}`,
-      `error: ${panel.dataset.workerError || '-'}`,
-    ];
-
-    panel.textContent = lines.join('\n');
+  function updateDebug() {
+    // Debug overlay intentionally disabled in the Chrome-first build.
   }
 
   /**
@@ -571,24 +523,15 @@
     const flipped = getBoardFlipped(board);
 
     const svg = ensureOverlay();
-    updateDebug('overlay', `drawing ${move}`);
-
     // Remove old arrow
     svg.querySelectorAll('.ch-arrow').forEach((el) => el.remove());
 
     const p1 = squareToPx(from, rect, squareSize, flipped);
     const p2 = squareToPx(to,   rect, squareSize, flipped);
 
-    // Keep the shaft slightly short so the head ends near the destination centre.
-    const dx = p2.x - p1.x;
-    const dy = p2.y - p1.y;
-    const len = Math.hypot(dx, dy);
-    const shorten = squareSize * 0.22;
-    const r = Math.max(0, (len - shorten) / len);
-
-    const shaftWidth = squareSize * 0.14;
-    const headLength = squareSize * 0.32;
-    const headWidth = squareSize * 0.24;
+    const shaftWidth = squareSize * 0.16;
+    const headLength = squareSize * 0.38;
+    const headWidth = squareSize * 0.30;
     const arrowColor = '#e2a11d';
 
     const marker = svg.querySelector('#ch-head');
@@ -596,7 +539,7 @@
     if (marker && markerPoly) {
       marker.setAttribute('markerWidth', String(headLength));
       marker.setAttribute('markerHeight', String(headWidth));
-      marker.setAttribute('refX', String(headLength - 1));
+      marker.setAttribute('refX', '0');
       marker.setAttribute('refY', String(headWidth / 2));
       markerPoly.setAttribute(
         'points',
@@ -607,11 +550,11 @@
     const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
     line.setAttribute('class', 'ch-arrow');
     line.setAttribute('x1', p1.x); line.setAttribute('y1', p1.y);
-    line.setAttribute('x2', p1.x + dx * r); line.setAttribute('y2', p1.y + dy * r);
+    line.setAttribute('x2', p2.x); line.setAttribute('y2', p2.y);
     line.setAttribute('stroke', arrowColor);
     line.setAttribute('stroke-width', shaftWidth);
-    line.setAttribute('stroke-opacity', '0.54');
-    line.setAttribute('stroke-linecap', 'round');
+    line.setAttribute('stroke-opacity', '0.58');
+    line.setAttribute('stroke-linecap', 'butt');
     line.setAttribute('marker-end', 'url(#ch-head)');
     svg.appendChild(line);
 
@@ -627,7 +570,6 @@
 
   function clearArrow() {
     if (overlay) overlay.querySelectorAll('.ch-arrow').forEach((el) => el.remove());
-    if (lastBestMove) updateDebug('overlay', `cleared ${lastBestMove}`);
   }
 
   // ─── Board Observation ────────────────────────────────────────────────────
