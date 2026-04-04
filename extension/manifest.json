@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Chess Helper",
+  "version": "1.0",
+  "description": "Best move overlay for chess.com using Stockfish",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["*://www.chess.com/*"],
+
+  "content_scripts": [{
+    "matches": ["*://www.chess.com/*"],
+    "js": ["content.js"],
+    "run_at": "document_idle"
+  }],
+
+  "background": {
+    "service_worker": "background.js"
+  },
+
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Chess Helper"
+  },
+
+  "web_accessible_resources": [{
+    "resources": ["stockfish.js", "stockfish.wasm"],
+    "matches": ["*://www.chess.com/*"]
+  }]
+}
