@@ -21,6 +21,85 @@
   let workerReady = false;
   let workerMode = 'extension';
   let searchTimeout = null;
+  let lastPositionKey = null;
+  let lastDetectedTurn = null;
+  let pendingAnalyze = false;
+  let ignoreNextBestMove = false;
+  let viewportListenersBound = false;
+  let boardResizeObserver = null;
+
+  const sharedLogic = globalThis.ChessHelperLogic || {};
+  const INITIAL_POSITION_KEY =
+    sharedLogic.INITIAL_POSITION_KEY ||
+    'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+  const resolveTurnContext = sharedLogic.resolveTurnContext || function ({
+    positionKey,
+    lastPositionKey: previousPositionKey,
+    lastDetectedTurn: previousTurn,
+    clockTurn,
+    ply,
+  }) {
+    if (clockTurn) {
+      return {
+        turn: clockTurn,
+        lastPositionKey: positionKey,
+        lastDetectedTurn: clockTurn,
+      };
+    }
+
+    if (Number.isInteger(ply) && ply >= 0) {
+      const turn = ply % 2 === 0 ? 'w' : 'b';
+      return {
+        turn,
+        lastPositionKey: positionKey,
+        lastDetectedTurn: turn,
+      };
+    }
+
+    if (previousPositionKey && previousTurn) {
+      const turn =
+        positionKey === previousPositionKey
+          ? previousTurn
+          : previousTurn === 'w'
+            ? 'b'
+            : 'w';
+
+      return {
+        turn,
+        lastPositionKey: positionKey,
+        lastDetectedTurn: turn,
+      };
+    }
+
+    const turn = positionKey === INITIAL_POSITION_KEY ? 'w' : (previousTurn || 'w');
+    return {
+      turn,
+      lastPositionKey: positionKey,
+      lastDetectedTurn: turn,
+    };
+  };
+  const projectSquareToPx = sharedLogic.squareToPx || function (square, rect, squareSize, flipped) {
+    const fileIdx = square.charCodeAt(0) - 97;
+    const rankIdx = parseInt(square[1], 10) - 1;
+    const col = flipped ? 7 - fileIdx : fileIdx;
+    const row = flipped ? rankIdx : 7 - rankIdx;
+
+    return {
+      x: rect.left + col * squareSize + squareSize / 2,
+      y: rect.top + row * squareSize + squareSize / 2,
+    };
+  };
+  const getClockTurn = sharedLogic.getClockTurn || function (activeClockPosition, flipped) {
+    if (activeClockPosition === 'bottom') {
+      return flipped ? 'b' : 'w';
+    }
+
+    if (activeClockPosition === 'top') {
+      return flipped ? 'w' : 'b';
+    }
+
+    return null;
+  };
 
   const PIECE_MAP = {
     wp: 'P', wr: 'R', wn: 'N', wb: 'B', wq: 'Q', wk: 'K',
@@ -38,11 +117,24 @@
     if (msg.type === 'SET_ENABLED') {
       enabled = msg.value;
       if (!enabled) {
+        const hadActiveSearch = worker && isAnalyzing;
+        if (hadActiveSearch) {
+          ignoreNextBestMove = true;
+          worker.postMessage('stop');
+        }
+        isAnalyzing = false;
+        clearTimeout(searchTimeout);
+        searchTimeout = null;
         clearArrow();
         lastFen = null;
+        lastBestMove = null;
+        pendingAnalyze = false;
+        if (!hadActiveSearch) {
+          ignoreNextBestMove = false;
+        }
       } else {
         init();
-        analyzePosition();
+        scheduleAnalysis();
       }
     }
   });
@@ -76,7 +168,7 @@
     try {
       worker = new Worker('/bundles/app/js/vendor/jschessengine/stockfish.asm.1abfa10c.js');
       workerMode = 'page';
-        updateDebug();
+      updateDebug();
     } catch (error) {
       console.warn('[ChessHelper] Page engine worker failed, using bundled engine:', error);
       worker = createExtensionWorker();
@@ -88,22 +180,37 @@
 
     worker.onmessage = (e) => {
       const line = typeof e.data === 'string' ? e.data : '';
-      if (line === 'uciok' || line === 'readyok' || line.startsWith('info depth')) {
+      if (line === 'uciok' || line === 'readyok') {
         console.debug('[ChessHelper] Engine:', line);
         updateDebug();
         workerReady = true;
+        if (pendingAnalyze && !isAnalyzing) {
+          flushPendingAnalysis();
+        }
+      }
+      if (line.startsWith('info depth')) {
+        console.debug('[ChessHelper] Engine:', line);
+        updateDebug();
       }
       if (line.startsWith('bestmove')) {
         const parts = line.split(' ');
         const move = parts[1];
+        const shouldIgnore = ignoreNextBestMove;
+        ignoreNextBestMove = false;
         isAnalyzing = false;
         clearTimeout(searchTimeout);
         searchTimeout = null;
-        lastBestMove = move || null;
+        lastBestMove = shouldIgnore ? null : (move || null);
         console.debug('[ChessHelper] Best move:', move, 'for', lastFen);
         updateDebug();
-        if (move && move !== '(none)') {
+        if (!shouldIgnore && move && move !== '(none)') {
           drawArrow(move);
+        } else {
+          clearArrow();
+        }
+
+        if (pendingAnalyze) {
+          flushPendingAnalysis();
         }
       }
     };
@@ -114,6 +221,9 @@
       clearTimeout(searchTimeout);
       searchTimeout = null;
       updateDebug();
+      if (pendingAnalyze) {
+        flushPendingAnalysis();
+      }
     };
 
     if (workerMode === 'extension') {
@@ -293,7 +403,6 @@
     const squareSize = boardRect.width / 8;
     const flipped = getBoardFlipped(board);
     const boardArr = Array.from({ length: 8 }, () => Array(8).fill(''));
-    let pieceCount = 0;
 
     pieces.forEach((pieceEl) => {
       let piece = '';
@@ -316,7 +425,6 @@
       const row = flipped ? 7 - screenRow : screenRow;
 
       boardArr[row][file] = piece;
-      pieceCount++;
     });
 
     let fenPos = '';
@@ -340,7 +448,7 @@
       if (row < 7) fenPos += '/';
     }
 
-    const turn = detectTurn(board);
+    const turn = detectTurn(board, fenPos);
     updateDebug();
 
     // We omit castling / en-passant for simplicity – move quality is still high
@@ -349,20 +457,24 @@
 
   /**
    * Detect whose turn it is.
-   * Tries the move-list length first, then falls back to clock activity.
+   * Prefers the live clock state, then falls back to move history.
    */
-  function detectTurn(board) {
-    const ply = getPlyCount();
-    if (ply !== null) {
-      return ply % 2 === 0 ? 'w' : 'b';
-    }
+  function detectTurn(board, positionKey) {
+    const resolved = resolveTurnContext({
+      positionKey,
+      lastPositionKey,
+      lastDetectedTurn,
+      clockTurn: getTurnFromActiveClock(board),
+      ply: getPlyCount(),
+    });
 
-    const clockTurn = getTurnFromActiveClock(board);
-    if (clockTurn) {
-      return clockTurn;
-    }
+    return rememberTurnState(resolved);
+  }
 
-    return 'w'; // safe default
+  function rememberTurnState(resolved) {
+    lastPositionKey = resolved.lastPositionKey;
+    lastDetectedTurn = resolved.lastDetectedTurn;
+    return resolved.turn;
   }
 
   function getPlyCount() {
@@ -408,11 +520,11 @@
     const isFlipped = getBoardFlipped(board);
 
     if (activeBottom) {
-      return isFlipped ? 'b' : 'w';
+      return getClockTurn('bottom', isFlipped);
     }
 
     if (activeTop) {
-      return isFlipped ? 'w' : 'b';
+      return getClockTurn('top', isFlipped);
     }
 
     return null;
@@ -420,11 +532,56 @@
 
   // ─── Analysis ─────────────────────────────────────────────────────────────
 
+  function scheduleAnalysis(options = {}) {
+    pendingAnalyze = true;
+
+    if (!enabled || !worker) return;
+
+    if (options.stopCurrent && isAnalyzing) {
+      ignoreNextBestMove = true;
+      clearArrow();
+      worker.postMessage('stop');
+      return;
+    }
+
+    if (!isAnalyzing) {
+      debouncedAnalyze();
+    }
+  }
+
+  function flushPendingAnalysis() {
+    if (!pendingAnalyze || isAnalyzing) return;
+
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(analyzePosition, 0);
+  }
+
   function analyzePosition() {
-    if (!enabled || !worker || isAnalyzing) return;
+    pendingAnalyze = false;
+
+    if (!enabled || !worker) return;
+
+    if (!workerReady) {
+      pendingAnalyze = true;
+      return;
+    }
+
+    if (isAnalyzing) {
+      pendingAnalyze = true;
+      return;
+    }
 
     const fen = buildFen();
-    if (!fen || fen === lastFen) return;
+    if (!fen) {
+      lastBestMove = null;
+      clearArrow();
+      return;
+    }
+
+    if (fen === lastFen) {
+      redrawArrow();
+      return;
+    }
 
     console.debug('[ChessHelper] Analyzing FEN:', fen);
     updateDebug();
@@ -436,8 +593,13 @@
     searchTimeout = setTimeout(() => {
       if (!isAnalyzing) return;
       isAnalyzing = false;
+      ignoreNextBestMove = true;
       updateDebug();
       console.warn('[ChessHelper] Search timed out for FEN:', fen);
+      worker.postMessage('stop');
+      if (pendingAnalyze) {
+        setTimeout(flushPendingAnalysis, 50);
+      }
     }, 2500);
 
     worker.postMessage(`position fen ${fen}`);
@@ -499,16 +661,7 @@
    * taking board position, size, and flip state into account.
    */
   function squareToPx(square, rect, squareSize, flipped) {
-    const fileIdx = square.charCodeAt(0) - 97; // 'a'=0 … 'h'=7
-    const rankIdx = parseInt(square[1]) - 1;     // '1'=0 … '8'=7
-
-    const col = flipped ? 7 - fileIdx : fileIdx;
-    const row = flipped ? rankIdx : 7 - rankIdx;
-
-    return {
-      x: rect.left + col * squareSize + squareSize / 2,
-      y: rect.top + row * squareSize + squareSize / 2,
-    };
+    return projectSquareToPx(square, rect, squareSize, flipped);
   }
 
   function drawArrow(move) {
@@ -572,9 +725,28 @@
     if (overlay) overlay.querySelectorAll('.ch-arrow').forEach((el) => el.remove());
   }
 
+  function redrawArrow() {
+    if (lastBestMove && enabled) {
+      drawArrow(lastBestMove);
+      return;
+    }
+
+    clearArrow();
+  }
+
   // ─── Board Observation ────────────────────────────────────────────────────
 
   let boardObserver = null;
+
+  function bindViewportListeners() {
+    if (viewportListenersBound) return;
+
+    const redraw = () => redrawArrow();
+
+    window.addEventListener('resize', redraw, { passive: true });
+    window.addEventListener('scroll', redraw, { passive: true });
+    viewportListenersBound = true;
+  }
 
   function startObserving() {
     const board = getBoard();
@@ -584,25 +756,41 @@
     }
 
     boardObserver?.disconnect();
-    boardObserver = new MutationObserver(debouncedAnalyze);
+    boardObserver = new MutationObserver(() => scheduleAnalysis({ stopCurrent: true }));
     boardObserver.observe(getBoardRoot(board), {
       childList: true,
       subtree: true,
       attributes: true,
     });
 
-    // Also watch viewport resize (board may move)
-    window.addEventListener('resize', () => { clearArrow(); debouncedAnalyze(); });
+    boardResizeObserver?.disconnect();
+    boardResizeObserver = new ResizeObserver(() => redrawArrow());
+    boardResizeObserver.observe(board);
 
-    analyzePosition();
+    bindViewportListeners();
+
+    scheduleAnalysis();
   }
 
   // SPA navigation detection
   let lastUrl = location.href;
   new MutationObserver(() => {
     if (location.href !== lastUrl) {
+      const hadActiveSearch = worker && isAnalyzing;
       lastUrl = location.href;
+      if (hadActiveSearch) {
+        ignoreNextBestMove = true;
+        worker.postMessage('stop');
+      }
+      isAnalyzing = false;
+      clearTimeout(searchTimeout);
+      searchTimeout = null;
       lastFen = null;
+      lastBestMove = null;
+      pendingAnalyze = false;
+      if (!hadActiveSearch) {
+        ignoreNextBestMove = false;
+      }
       clearArrow();
       setTimeout(startObserving, 1200);
     }
